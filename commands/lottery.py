@@ -1,4 +1,5 @@
 import random
+import traceback
 from datetime import datetime, time, timedelta, timezone
 
 import discord
@@ -104,21 +105,30 @@ class JoinLotteryButton(discord.ui.Button):
         if not isinstance(member, discord.Member):
             return await interaction.response.send_message("エラーが発生しました。", ephemeral=True)
 
+        await interaction.response.defer()
+
         user_id = str(member.id)
         user_ref = db.collection("users").document(user_id)
-        status, debt, entrants = _enter(db.transaction(), _lottery_ref(), user_ref, user_id, member.display_name)
+        try:
+            status, debt, entrants = _enter(db.transaction(), _lottery_ref(), user_ref, user_id, member.display_name)
+        except Exception:
+            traceback.print_exc()
+            return await interaction.followup.send("参加処理に失敗しました。管理者にお問い合わせください。", ephemeral=True)
 
         if status == "debt":
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"借金があるため宝くじには参加できません。\n"
                 f"残債：**{debt:,} wp**（`/repay` で返済できます）",
                 ephemeral=True,
             )
 
         if status == "already":
-            return await interaction.response.send_message("今週の宝くじにはすでに参加しています。", ephemeral=True)
+            return await interaction.followup.send("今週の宝くじにはすでに参加しています。", ephemeral=True)
 
-        await interaction.response.edit_message(embed=build_embed(entrants), view=LotteryView())
+        try:
+            await interaction.edit_original_response(embed=build_embed(entrants), view=LotteryView())
+        except discord.HTTPException as e:
+            print(f"[lottery] 参加者パネルの更新に失敗しました: {e}")
         await interaction.followup.send("🎫 今週の宝くじに参加しました！ 土曜日20時の発表をお待ちください。", ephemeral=True)
 
 
@@ -178,8 +188,12 @@ class Lottery(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             print(f"[lottery] チャンネルが見つからないため発表できませんでした: {LOTTERY_CHANNEL_ID}")
             return
-        await self._reset_panel(channel)
-        await channel.send(message)
+        # 例外が漏れると tasks.loop が停止し、翌週以降の抽選も行われなくなる
+        try:
+            await channel.send(message)
+            await self._reset_panel(channel)
+        except Exception:
+            traceback.print_exc()
 
     @weekly_draw.before_loop
     async def before_weekly_draw(self):
@@ -190,14 +204,36 @@ class Lottery(commands.Cog):
         if not isinstance(interaction.user, discord.Member) or not any(r.id == ADMIN_ROLE_ID for r in interaction.user.roles):
             return await interaction.response.send_message("権限がありません", ephemeral=True)
 
+        await interaction.response.defer(ephemeral=True)
+
         channel = self.bot.get_channel(LOTTERY_CHANNEL_ID)
         if not isinstance(channel, discord.TextChannel):
-            return await interaction.response.send_message("チャンネルが見つかりませんでした。", ephemeral=True)
+            return await interaction.followup.send("チャンネルが見つかりませんでした。", ephemeral=True)
 
-        entrants = (_lottery_ref().get().to_dict() or {}).get("entrants", {})
-        message = await channel.send(embed=build_embed(entrants), view=LotteryView())
-        _panel_ref().set({"message_id": str(message.id)})
-        await interaction.response.send_message("宝くじメッセージを投稿しました！", ephemeral=True)
+        try:
+            entrants = (_lottery_ref().get().to_dict() or {}).get("entrants", {})
+            message = await channel.send(embed=build_embed(entrants), view=LotteryView())
+        except discord.Forbidden:
+            traceback.print_exc()
+            return await interaction.followup.send(
+                f"{channel.mention} に投稿する権限がありません。\n"
+                f"botに「チャンネルを見る」「メッセージを送信」「埋め込みリンク」の権限を付けてください。",
+                ephemeral=True,
+            )
+        except Exception as e:
+            traceback.print_exc()
+            return await interaction.followup.send(
+                f"投稿に失敗しました（{type(e).__name__}）。詳細はbotのログを確認してください。", ephemeral=True
+            )
+
+        try:
+            _panel_ref().set({"message_id": str(message.id)})
+        except Exception:
+            traceback.print_exc()
+            return await interaction.followup.send(
+                "パネルは投稿しましたが、保存に失敗したため抽選後に参加者の表示がリセットされません。", ephemeral=True
+            )
+        await interaction.followup.send("宝くじメッセージを投稿しました！", ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
