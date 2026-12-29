@@ -27,10 +27,6 @@ def _panel_ref():
     return db.collection("lottery").document("panel")
 
 
-def _debt_of(snap) -> int:
-    return int((snap.to_dict() or {}).get("debt", {}).get("amount", 0))
-
-
 def build_embed(entrants: dict) -> discord.Embed:
     ordered = sorted(entrants.values(), key=lambda e: e.get("joined_at", 0))
     names = [e.get("name", "（不明）") for e in ordered[:MAX_LISTED_NAMES]]
@@ -44,7 +40,6 @@ def build_embed(entrants: dict) -> discord.Embed:
             f"毎週**土曜日20時**に抽選を行い、当選者1名に **{PRIZE:,} wp** をプレゼント！\n\n"
             f"・参加は無料、ボタンを押すだけ\n"
             f"・1人1週につき1口まで\n"
-            f"・借金がある人は参加できません（抽選時に借金がある場合も対象外）\n"
             f"・抽選後は参加者がリセットされるので、毎週参加してください\n\n"
             f"**今週の参加者（{len(ordered)}人）**\n{name_list}"
         ),
@@ -53,42 +48,33 @@ def build_embed(entrants: dict) -> discord.Embed:
 
 
 @gcf.transactional
-def _enter(tx, lottery_ref, user_ref, user_id: str, name: str) -> tuple[str, int, dict]:
-    user_snap = user_ref.get(transaction=tx)
+def _enter(tx, lottery_ref, user_id: str, name: str) -> tuple[str, dict]:
     entrants = (lottery_ref.get(transaction=tx).to_dict() or {}).get("entrants", {})
-
-    debt = _debt_of(user_snap)
-    if debt > 0:
-        return "debt", debt, entrants
     if user_id in entrants:
-        return "already", debt, entrants
+        return "already", entrants
 
     entry = {"name": name, "joined_at": datetime.now(JST).timestamp()}
     tx.set(lottery_ref, {"entrants": {user_id: entry}}, merge=True)
-    return "joined", debt, {**entrants, user_id: entry}
+    return "joined", {**entrants, user_id: entry}
 
 
 @gcf.transactional
-def _draw(tx, lottery_ref, today: str) -> tuple[str | None, int, int] | None:
+def _draw(tx, lottery_ref, today: str) -> tuple[str | None, int] | None:
     data = lottery_ref.get(transaction=tx).to_dict() or {}
     if data.get("last_draw_date") == today:
         return None
 
     entrants = list(data.get("entrants", {}).keys())
-    user_refs = {uid: db.collection("users").document(uid) for uid in entrants}
-    snaps = {uid: ref.get(transaction=tx) for uid, ref in user_refs.items()}
-
-    # 参加後に借金した人も抽選対象外にする
-    eligible = [uid for uid in entrants if _debt_of(snaps[uid]) == 0]
 
     winner_id = None
-    if eligible:
-        winner_id = _rng.choice(eligible)
-        points = int((snaps[winner_id].to_dict() or {}).get("points", {}).get(WAKUSEI_KEY, 0))
-        tx.set(user_refs[winner_id], {"points": {WAKUSEI_KEY: points + PRIZE}}, merge=True)
+    if entrants:
+        winner_id = _rng.choice(entrants)
+        winner_ref = db.collection("users").document(winner_id)
+        points = int((winner_ref.get(transaction=tx).to_dict() or {}).get("points", {}).get(WAKUSEI_KEY, 0))
+        tx.set(winner_ref, {"points": {WAKUSEI_KEY: points + PRIZE}}, merge=True)
 
     tx.set(lottery_ref, {"entrants": {}, "last_draw_date": today, "last_winner_id": winner_id})
-    return winner_id, len(entrants), len(eligible)
+    return winner_id, len(entrants)
 
 
 class JoinLotteryButton(discord.ui.Button):
@@ -104,16 +90,7 @@ class JoinLotteryButton(discord.ui.Button):
         if not isinstance(member, discord.Member):
             return await interaction.response.send_message("エラーが発生しました。", ephemeral=True)
 
-        user_id = str(member.id)
-        user_ref = db.collection("users").document(user_id)
-        status, debt, entrants = _enter(db.transaction(), _lottery_ref(), user_ref, user_id, member.display_name)
-
-        if status == "debt":
-            return await interaction.response.send_message(
-                f"借金があるため宝くじには参加できません。\n"
-                f"残債：**{debt:,} wp**（`/repay` で返済できます）",
-                ephemeral=True,
-            )
+        status, entrants = _enter(db.transaction(), _lottery_ref(), str(member.id), member.display_name)
 
         if status == "already":
             return await interaction.response.send_message("今週の宝くじにはすでに参加しています。", ephemeral=True)
@@ -163,16 +140,16 @@ class Lottery(commands.Cog):
         if result is None:
             return
 
-        winner_id, total, eligible = result
+        winner_id, total = result
         if winner_id:
-            print(f"[lottery] 当選者 {winner_id} に {PRIZE}WP を付与しました（参加 {total} 人、抽選対象 {eligible} 人）")
+            print(f"[lottery] 当選者 {winner_id} に {PRIZE}WP を付与しました（参加 {total} 人）")
             message = (
                 f"🎉 **今週の宝くじ当選者は <@{winner_id}> さん！**\n"
-                f"**{PRIZE:,} wp** を獲得しました！（参加者 {eligible} 人）\n"
+                f"**{PRIZE:,} wp** を獲得しました！（参加者 {total} 人）\n"
                 f"次回の抽選は来週土曜日20時です。"
             )
         else:
-            message = "今週の宝くじは抽選対象の参加者がいなかったため、当選者はいませんでした。"
+            message = "今週の宝くじは参加者がいなかったため、当選者はいませんでした。"
 
         channel = self.bot.get_channel(LOTTERY_CHANNEL_ID)
         if not isinstance(channel, discord.TextChannel):

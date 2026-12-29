@@ -39,21 +39,13 @@ class BuyRedPlanetRoleButton(discord.ui.Button):
             snap = docref.get(transaction=tx)
             data = snap.to_dict() or {}
             cur = int(data.get("points", {}).get(WAKUSEI_KEY, 0))
-            debt = int(data.get("debt", {}).get("amount", 0))
-            if debt > 0 or cur < REQUIRED_POINTS:
-                return None, cur, debt
+            if cur < REQUIRED_POINTS:
+                return None, cur
             new_val = cur - REQUIRED_POINTS
             tx.set(docref, {"points": {WAKUSEI_KEY: new_val}}, merge=True)
-            return new_val, cur, debt
+            return new_val, cur
 
-        new_val, cur, debt = _tx(db.transaction(), ref)
-
-        if debt > 0:
-            return await interaction.response.send_message(
-                f"借金があるためRED PLANETロールは購入できません。\n"
-                f"残債：**{debt:,} wp**（`/repay` で返済できます）",
-                ephemeral=True,
-            )
+        new_val, cur = _tx(db.transaction(), ref)
 
         if new_val is None:
             needed = REQUIRED_POINTS - cur
