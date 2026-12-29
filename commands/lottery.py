@@ -1,4 +1,5 @@
 import random
+import traceback
 from datetime import datetime, time, timedelta, timezone
 
 import discord
@@ -9,6 +10,7 @@ from firebase_config import db
 from config import ADMIN_ROLE_ID
 
 LOTTERY_CHANNEL_ID = 1571092576059138078
+LOTTERY_HISTORY_CHANNEL_ID = 1587321912462278818
 WAKUSEI_KEY = "わくせい"
 PRIZE = 30_000
 JST = timezone(timedelta(hours=9))
@@ -116,13 +118,17 @@ class Lottery(commands.Cog):
         self.weekly_draw.cancel()
 
     async def _reset_panel(self, channel: discord.TextChannel):
-        panel = _panel_ref().get().to_dict() or {}
+        try:
+            panel = _panel_ref().get().to_dict() or {}
+        except Exception:
+            traceback.print_exc()
+            return
         message_id = panel.get("message_id")
         if not message_id:
             return
         try:
             await channel.get_partial_message(int(message_id)).edit(embed=build_embed({}), view=LotteryView())
-        except discord.HTTPException as e:
+        except Exception as e:
             print(f"[lottery] 参加者パネルのリセットに失敗しました: {e}")
 
     @tasks.loop(time=DRAW_TIME)
@@ -141,6 +147,7 @@ class Lottery(commands.Cog):
             return
 
         winner_id, total = result
+        date_label = now.strftime("%Y/%m/%d")
         if winner_id:
             print(f"[lottery] 当選者 {winner_id} に {PRIZE}WP を付与しました（参加 {total} 人）")
             message = (
@@ -148,15 +155,55 @@ class Lottery(commands.Cog):
                 f"**{PRIZE:,} wp** を獲得しました！（参加者 {total} 人）\n"
                 f"次回の抽選は来週土曜日20時です。"
             )
+            history = f"🎫 **{date_label}** 当選者：<@{winner_id}> さん（**{PRIZE:,} wp**／参加者 {total} 人）"
         else:
             message = "今週の宝くじは参加者がいなかったため、当選者はいませんでした。"
+            history = f"🎫 **{date_label}** 当選者なし（参加者 0 人）"
+
+        # 例外が漏れると tasks.loop が停止し、翌週以降の抽選も行われなくなるため、各処理で握りつぶす
+        await self._post_history(history)
 
         channel = self.bot.get_channel(LOTTERY_CHANNEL_ID)
         if not isinstance(channel, discord.TextChannel):
             print(f"[lottery] チャンネルが見つからないため発表できませんでした: {LOTTERY_CHANNEL_ID}")
             return
+        await self._replace_announcement(channel, message)
         await self._reset_panel(channel)
-        await channel.send(message)
+
+    async def _post_history(self, content: str):
+        channel = self.bot.get_channel(LOTTERY_HISTORY_CHANNEL_ID)
+        if not isinstance(channel, discord.TextChannel):
+            print(f"[lottery] 履歴チャンネルが見つかりませんでした: {LOTTERY_HISTORY_CHANNEL_ID}")
+            return
+        try:
+            # 当選者への通知は宝くじチャンネルの発表で行うので、履歴ではメンションを鳴らさない
+            await channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            traceback.print_exc()
+
+    async def _replace_announcement(self, channel: discord.TextChannel, content: str):
+        """宝くじチャンネルには最新の当選発表だけを残す。"""
+        try:
+            new_message = await channel.send(content)
+        except Exception:
+            traceback.print_exc()
+            return
+
+        try:
+            old_id = (_panel_ref().get().to_dict() or {}).get("announcement_id")
+            _panel_ref().set({"announcement_id": str(new_message.id)}, merge=True)
+        except Exception:
+            traceback.print_exc()
+            return
+
+        if not old_id:
+            return
+        try:
+            await channel.get_partial_message(int(old_id)).delete()
+        except discord.NotFound:
+            pass
+        except Exception:
+            traceback.print_exc()
 
     @weekly_draw.before_loop
     async def before_weekly_draw(self):
@@ -173,7 +220,7 @@ class Lottery(commands.Cog):
 
         entrants = (_lottery_ref().get().to_dict() or {}).get("entrants", {})
         message = await channel.send(embed=build_embed(entrants), view=LotteryView())
-        _panel_ref().set({"message_id": str(message.id)})
+        _panel_ref().set({"message_id": str(message.id)}, merge=True)
         await interaction.response.send_message("宝くじメッセージを投稿しました！", ephemeral=True)
 
 
